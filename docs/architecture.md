@@ -86,6 +86,12 @@ end-to-end callers, the internal `match_atp_with` candidate visitor also support
 rejecting a candidate after interpretation failure and continuing the same search.
 No structure is written to the input until a candidate has been accepted.
 
+A conservative fast path follows the first greedy path and accepts it only when no
+continuation fails; otherwise it resumes the complete hierarchical search. The full
+search keeps one mutable match trace and restores per-frame snapshots on backtracking,
+so matched cells do not require per-branch heap nodes. Single-cell dispatch and early
+exits avoid boxed iterator allocation as well.
+
 ---
 
 ## Interpretation phases
