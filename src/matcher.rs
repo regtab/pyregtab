@@ -16,6 +16,7 @@ struct MatchState {
     pairs: Vec<(Arc<CellPattern>, (usize, usize))>,
     subtables: Vec<(usize, usize)>,      // (row_start, row_end)
     subrows: Vec<(usize, usize, usize)>, // (row, col_start, col_end)
+    cells: Vec<(usize, usize)>,          // reusable row-coordinate scratch space
 }
 
 #[derive(Clone, Copy)]
@@ -517,7 +518,8 @@ fn fast_dispatch_row(
     if !row_satisfies(syntax, env, row_index, pattern.condition.as_ref())? {
         return Ok(None);
     }
-    let cells = syntax.cells_of_row(row_index);
+    let mut cells = std::mem::take(&mut state.cells);
+    syntax.cells_of_row_into(row_index, &mut cells);
     let saved = state.snapshot();
     let inner = fast_match_patterns(
         &pattern.subrow_patterns,
@@ -526,8 +528,9 @@ fn fast_dispatch_row(
         &|p: &Arc<SubrowPattern>| p.quantifier,
         &mut |p, i, st| fast_dispatch_subrow(p, &cells, i, row_index, syntax, env, st),
     )?;
+    state.cells = cells;
     match inner {
-        Some(FastOutcome::Position(next)) if next == cells.len() => {
+        Some(FastOutcome::Position(next)) if next == state.cells.len() => {
             Ok(Some(FastOutcome::Position(row_index + 1)))
         }
         Some(FastOutcome::Backtrack) => Ok(Some(FastOutcome::Backtrack)),
@@ -1106,18 +1109,42 @@ pub fn construct_semantics(
 
 // ---------------------------------------------------------------- AtpMatcher
 
+fn apply_subrow(syntax: &mut SyntaxCore, row: usize, col_start: usize, col_end: usize) -> CoreResult<()> {
+    let current = &syntax.rows[row].subrows;
+    let is_default = col_start == 0
+        && col_end == syntax.num_cols - 1
+        && current.len() == 1
+        && current[0].col_start == 0
+        && current[0].col_end == syntax.num_cols - 1;
+    if !is_default {
+        syntax.define_subrow(row, col_start, col_end)?;
+    }
+    Ok(())
+}
+
 /// `AtpMatcher.applyMatchedStructure`.
 pub fn apply_structure(syntax: &mut SyntaxCore, result: &SyntaxMatch) -> CoreResult<()> {
     let mut starts: Vec<usize> = result.subtables.iter().map(|&(s, _)| s).collect();
     starts.sort_unstable();
     starts.dedup();
-    if !starts.is_empty() {
+    let has_default_subtable = starts.len() == 1
+        && starts[0] == 0
+        && syntax.subtables.len() == 1
+        && syntax.subtables[0].row_start == 0
+        && syntax.subtables[0].row_end == syntax.num_rows - 1;
+    if !starts.is_empty() && !has_default_subtable {
         syntax.define_subtables(&starts)?;
     }
-    let mut subrows = result.subrows.clone();
-    subrows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    for (row, cs, ce) in subrows {
-        syntax.define_subrow(row, cs, ce)?;
+    if result.subrows.is_sorted_by(|a, b| (a.0, a.1) <= (b.0, b.1)) {
+        for &(row, col_start, col_end) in &result.subrows {
+            apply_subrow(syntax, row, col_start, col_end)?;
+        }
+    } else {
+        let mut subrows = result.subrows.clone();
+        subrows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (row, col_start, col_end) in subrows {
+            apply_subrow(syntax, row, col_start, col_end)?;
+        }
     }
     Ok(())
 }
@@ -1155,7 +1182,8 @@ pub(crate) fn match_atp_with<T>(
             FastMatch::Backtrack => None,
         }
     };
-    if let Some((value, candidate)) = fast_selected {
+    if let Some((value, mut candidate)) = fast_selected {
+        candidate.pairs = Vec::new();
         apply_structure(syntax, &candidate)?;
         return Ok(Some(value));
     }
@@ -1183,9 +1211,10 @@ pub(crate) fn match_atp_with<T>(
             }
         })?;
     }
-    let Some((value, candidate)) = selected else {
+    let Some((value, mut candidate)) = selected else {
         return Ok(None);
     };
+    candidate.pairs = Vec::new();
     apply_structure(syntax, &candidate)?;
     Ok(Some(value))
 }
@@ -1693,6 +1722,61 @@ mod hierarchical_backtracking_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod structure_tests {
+    use super::*;
+
+    #[test]
+    fn apply_structure_skips_only_an_existing_default_subrow() {
+        let mut syntax = SyntaxCore::new(2, 3).unwrap();
+        syntax.define_subtables(&[0, 1]).unwrap();
+        syntax.define_subrow(0, 0, 1).unwrap();
+        syntax.define_subrow(0, 2, 2).unwrap();
+        let result = SyntaxMatch {
+            pairs: Vec::new(),
+            subtables: vec![(0, 1)],
+            subrows: vec![(0, 0, 2), (1, 0, 2)],
+        };
+        apply_structure(&mut syntax, &result).unwrap();
+        assert_eq!(syntax.subtables.len(), 1);
+        assert_eq!((syntax.subtables[0].row_start, syntax.subtables[0].row_end), (0, 1));
+        assert_eq!(syntax.rows[0].subrows.len(), 3);
+        let last = syntax.rows[0].subrows.last().unwrap();
+        assert_eq!((last.col_start, last.col_end), (0, 2));
+        assert_eq!(syntax.rows[1].subrows.len(), 1);
+        assert_eq!((syntax.rows[1].subrows[0].col_start, syntax.rows[1].subrows[0].col_end), (0, 2));
+    }
+
+    #[test]
+    fn apply_structure_sorts_only_unordered_fallback() {
+        let mut syntax = SyntaxCore::new(1, 2).unwrap();
+        let result = SyntaxMatch {
+            pairs: Vec::new(),
+            subtables: vec![(0, 0)],
+            subrows: vec![(0, 1, 1), (0, 0, 0)],
+        };
+        apply_structure(&mut syntax, &result).unwrap();
+        let actual: Vec<_> = syntax.rows[0]
+            .subrows
+            .iter()
+            .map(|subrow| (subrow.col_start, subrow.col_end))
+            .collect();
+        assert_eq!(actual, vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn cells_of_row_into_reuses_allocation() {
+        let syntax = SyntaxCore::new(2, 2).unwrap();
+        let mut cells = Vec::with_capacity(8);
+        let pointer = cells.as_ptr();
+        syntax.cells_of_row_into(0, &mut cells);
+        assert_eq!(cells, vec![(0, 0), (0, 1)]);
+        syntax.cells_of_row_into(1, &mut cells);
+        assert_eq!(cells, vec![(1, 0), (1, 1)]);
+        assert_eq!(cells.as_ptr(), pointer);
     }
 }
 

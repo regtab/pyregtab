@@ -305,14 +305,19 @@ impl SyntaxCore {
             .position(|sr| sr.col_start <= col && col <= sr.col_end)
     }
 
-    /// Cells of a row in subrow order (matches Java `cellsOf(row)`).
-    pub fn cells_of_row(&self, row: usize) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
+    pub(crate) fn cells_of_row_into(&self, row: usize, out: &mut Vec<(usize, usize)>) {
+        out.clear();
         for sr in &self.rows[row].subrows {
             for c in sr.col_start..=sr.col_end {
                 out.push((row, c));
             }
         }
+    }
+
+    /// Cells of a row in subrow order (matches Java `cellsOf(row)`).
+    pub fn cells_of_row(&self, row: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        self.cells_of_row_into(row, &mut out);
         out
     }
 

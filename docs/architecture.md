@@ -90,7 +90,10 @@ A conservative fast path follows the first greedy path and accepts it only when 
 continuation fails; otherwise it resumes the complete hierarchical search. The full
 search keeps one mutable match trace and restores per-frame snapshots on backtracking,
 so matched cells do not require per-branch heap nodes. Single-cell dispatch and early
-exits avoid boxed iterator allocation as well.
+exits avoid boxed iterator allocation as well. Fast row dispatch reuses a coordinate
+buffer, and accepted cell pairs are released before structure application. Applying
+subrows uses their natural order with a sorting fallback and skips only full-width
+definitions that already match the current default structure.
 
 ---
 
