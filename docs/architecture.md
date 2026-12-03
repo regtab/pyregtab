@@ -76,7 +76,15 @@ flowchart TB
     I --> R["Recordset"]
 ```
 
-If the pattern does not match, `AtpMatcher.match` returns `Optional.empty()`.
+If no complete syntactic candidate passes semantic construction, `AtpMatcher.match`
+returns `Optional.empty()`. The Rust matcher lazily enumerates complete matches in
+greedy order using hierarchical backtracking and branch-local match traces. A soft
+semantic failure resumes the next candidate; internal errors are propagated.
+
+The public Python API keeps `TableInterpreter.interpret` separate. For native
+end-to-end callers, the internal `match_atp_with` candidate visitor also supports
+rejecting a candidate after interpretation failure and continuing the same search.
+No structure is written to the input until a candidate has been accepted.
 
 ---
 

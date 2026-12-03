@@ -2842,33 +2842,19 @@ impl PyInterpretableTable {
     }
 }
 
-/// Outcome of a GIL-free match of one table: the updated syntax core plus
-/// constructed semantics (inner None when the pattern did not match).
-type MatchOutcome = CoreResult<Option<(SyntaxCore, Option<SemanticsCore>)>>;
+/// Outcome of a GIL-free match of one table: the updated syntax core and semantics.
+type MatchOutcome = CoreResult<Option<(SyntaxCore, SemanticsCore)>>;
 
 /// Fast-path match of one syntax core (pattern has no Python callbacks):
 /// runs entirely without touching Python objects, so it may execute with the
-/// GIL released and on any thread. Mirrors the phases of `AtpMatcher.match`.
+/// GIL released and on any thread.
 fn match_core_no_gil(
     pattern: &sp::TablePattern,
     ctx: &[CtxItem],
     mut core: SyntaxCore,
 ) -> MatchOutcome {
-    let result = {
-        let env = EvalEnv { syntax: &core, py_table: None };
-        matcher::syntax_match(pattern, &core, &env)?
-    };
-    let Some(result) = result else {
-        return Ok(None);
-    };
-    matcher::apply_structure(&mut core, &result)?;
-    let env = EvalEnv { syntax: &core, py_table: None };
-    match matcher::construct_semantics(&result.pairs, ctx.to_vec(), &core, &env) {
-        Ok(sem) => Ok(Some((core, Some(sem)))),
-        // structure changes survive a MatchException, as in Java
-        Err(matcher::SemErr::Match(_)) => Ok(Some((core, None))),
-        Err(matcher::SemErr::Other(e)) => Err(e),
-    }
+    let sem = matcher::match_atp(pattern, &mut core, ctx.to_vec())?;
+    Ok(sem.map(|sem| (core, sem)))
 }
 
 #[pyclass(name = "AtpMatcher")]
@@ -2895,7 +2881,7 @@ impl PyAtpMatcher {
         if !atp.core.has_py_callbacks() {
             // Fast path: no Python callbacks in the pattern — run the whole
             // match on a private copy of the syntax core with the GIL
-            // released, then write the matched structure back.
+            // released, then write the selected structure back.
             let core = syntax.borrow().core.clone();
             let pattern = atp.core.clone();
             let outcome: MatchOutcome =
@@ -2904,7 +2890,7 @@ impl PyAtpMatcher {
                 None => Ok(None),
                 Some((core, sem)) => {
                     syntax.borrow_mut().core = core;
-                    Ok(sem.map(|sem| PyInterpretableTable {
+                    Ok(Some(PyInterpretableTable {
                         table: syntax.clone().unbind(),
                         sem: Arc::new(sem),
                     }))
@@ -2912,33 +2898,17 @@ impl PyAtpMatcher {
             };
         }
 
-        // Slow path: Python callbacks participate — keep the GIL.
+        // Python callbacks receive the original table handle. Matching still
+        // uses a private core so rejected candidates never alter the input.
+        let mut core = syntax.borrow().core.clone();
         let table_any: Py<PyAny> = syntax.clone().unbind().into_any();
-        // Phase 1: syntactic matching (immutable borrow)
-        let result = {
-            let s = syntax.borrow();
-            let env = EvalEnv { syntax: &s.core, py_table: Some(&table_any) };
-            matcher::syntax_match(&atp.core, &s.core, &env).map_err(core_err)?
-        };
-        let Some(result) = result else {
+        let sem = matcher::match_atp_with_env(&atp.core, &mut core, ctx, Some(&table_any))
+            .map_err(core_err)?;
+        let Some(sem) = sem else {
             return Ok(None);
         };
-        // Phase 2: apply matched structure (mutable borrow)
-        {
-            let mut s = syntax.borrow_mut();
-            matcher::apply_structure(&mut s.core, &result).map_err(core_err)?;
-        }
-        // Phase 3: semantic construction (immutable borrow)
-        let sem = {
-            let s = syntax.borrow();
-            let env = EvalEnv { syntax: &s.core, py_table: Some(&table_any) };
-            match matcher::construct_semantics(&result.pairs, ctx, &s.core, &env) {
-                Ok(sem) => Some(sem),
-                Err(matcher::SemErr::Match(_)) => None,
-                Err(matcher::SemErr::Other(e)) => return Err(core_err(e)),
-            }
-        };
-        Ok(sem.map(|sem| PyInterpretableTable {
+        syntax.borrow_mut().core = core;
+        Ok(Some(PyInterpretableTable {
             table: syntax.clone().unbind(),
             sem: Arc::new(sem),
         }))
@@ -3021,7 +2991,7 @@ impl PyAtpMatcher {
                 None => results.push(None),
                 Some((core, sem)) => {
                     syntax.borrow_mut().core = core;
-                    results.push(sem.map(|sem| PyInterpretableTable {
+                    results.push(Some(PyInterpretableTable {
                         table: syntax.clone().unbind(),
                         sem: Arc::new(sem),
                     }));

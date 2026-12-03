@@ -10,109 +10,268 @@ use std::sync::Arc;
 
 // ---------------------------------------------------------------- match state
 
-#[derive(Default)]
-struct MatchState {
-    pairs: Vec<(Arc<CellPattern>, (usize, usize))>,
-    subtables: Vec<(usize, usize)>,          // (row_start, row_end)
-    subrows: Vec<(usize, usize, usize)>,     // (row, col_start, col_end)
+struct MatchNode<T> {
+    value: T,
+    previous: MatchList<T>,
 }
 
-#[derive(Clone, Copy)]
-struct Snapshot {
-    pairs: usize,
-    subtables: usize,
-    subrows: usize,
+struct MatchList<T>(Option<Arc<MatchNode<T>>>);
+
+impl<T> Clone for MatchList<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
-impl MatchState {
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            pairs: self.pairs.len(),
-            subtables: self.subtables.len(),
-            subrows: self.subrows.len(),
+impl<T> Default for MatchList<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> Drop for MatchList<T> {
+    fn drop(&mut self) {
+        let mut current = self.0.take();
+        while let Some(node) = current {
+            match Arc::try_unwrap(node) {
+                Ok(mut node) => current = node.previous.0.take(),
+                Err(_) => break,
+            }
         }
     }
-    fn restore(&mut self, s: Snapshot) {
-        self.pairs.truncate(s.pairs);
-        self.subtables.truncate(s.subtables);
-        self.subrows.truncate(s.subrows);
+}
+
+impl<T> MatchList<T> {
+    fn push(&self, value: T) -> Self {
+        Self(Some(Arc::new(MatchNode {
+            value,
+            previous: self.clone(),
+        })))
+    }
+
+    fn to_vec(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        let mut values = Vec::new();
+        let mut current = self;
+        while let Some(node) = &current.0 {
+            values.push(node.value.clone());
+            current = &node.previous;
+        }
+        values.reverse();
+        values
     }
 }
 
-/// Success => Some(next_index); failure => None.
-type Outcome = Option<usize>;
+#[derive(Clone, Default)]
+struct MatchState {
+    pairs: MatchList<(Arc<CellPattern>, (usize, usize))>,
+    subtables: MatchList<(usize, usize)>, // (row_start, row_end)
+    subrows: MatchList<(usize, usize, usize)>, // (row, col_start, col_end)
+}
+
+type SearchResult = CoreResult<(usize, MatchState)>;
+type SearchIter<'a> = Box<dyn Iterator<Item = SearchResult> + 'a>;
 
 // ---------------------------------------------------------------- generic algorithm
 
-/// Port of the generic `matchPatterns` (backtracking over a pattern list).
-fn match_patterns<P>(
-    patterns: &[P],
-    element_index: usize,
-    state: &mut MatchState,
-    quantifier_of: &dyn Fn(&P) -> Quantifier,
-    dispatch: &mut dyn FnMut(&P, usize, &mut MatchState) -> CoreResult<Outcome>,
-) -> CoreResult<Outcome> {
-    let mut i = element_index;
+struct RepeatFrame<'a> {
+    position: usize,
+    count: i64,
+    state: MatchState,
+    dispatch: SearchIter<'a>,
+}
 
-    for j in 0..patterns.len() {
-        let pattern = &patterns[j];
-        let q = quantifier_of(pattern);
-        let mut min = q.min();
-        let max = q.max();
-        let mut stack: Vec<(usize, Snapshot)> = Vec::new();
+/// Lazy `RepeatAll`: longer repetitions and their internal alternatives come
+/// first. The explicit frame stack keeps long input repetitions off the call stack.
+struct RepeatAll<'a, P, D> {
+    pattern: &'a P,
+    dispatch: D,
+    min: i64,
+    max: i64,
+    frames: Vec<RepeatFrame<'a>>,
+    pending: Option<(usize, MatchState)>,
+    done: bool,
+}
 
-        // No "i < n" guard: a pattern that can match empty (a subrow/subtable
-        // whose children are all optional) must be tried at the end of the
-        // sequence too; cell and row dispatchers fail on their own when i >= n.
-        while (stack.len() as i64) < max {
-            let saved = state.snapshot();
-            let dispatched = dispatch(pattern, i, state)?;
-            match dispatched {
-                Some(next) => {
-                    stack.push((i, saved));
-                    if next == i {
-                        // Empty iteration: as in regex engines, an empty match is
-                        // never repeated and satisfies any remaining lower bound
-                        // ((a*)+ and (a*){3} match "").
-                        min = 0;
-                        break;
+impl<'a, P, D> RepeatAll<'a, P, D>
+where
+    D: Fn(&'a P, usize, MatchState) -> SearchIter<'a> + Clone + 'a,
+{
+    fn new(
+        pattern: &'a P,
+        position: usize,
+        quantifier: Quantifier,
+        state: MatchState,
+        dispatch: D,
+    ) -> Self {
+        let max = quantifier.max();
+        let (pending, frames) = if max == 0 {
+            (Some((position, state)), Vec::new())
+        } else {
+            let dispatched = dispatch(pattern, position, state.clone());
+            (
+                None,
+                vec![RepeatFrame {
+                    position,
+                    count: 0,
+                    state,
+                    dispatch: dispatched,
+                }],
+            )
+        };
+        Self {
+            pattern,
+            dispatch,
+            min: quantifier.min(),
+            max,
+            frames,
+            pending,
+            done: false,
+        }
+    }
+}
+
+impl<'a, P, D> Iterator for RepeatAll<'a, P, D>
+where
+    D: Fn(&'a P, usize, MatchState) -> SearchIter<'a> + Clone + 'a,
+{
+    type Item = SearchResult;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if let Some(state) = self.pending.take() {
+            self.done = true;
+            return Some(Ok(state));
+        }
+        loop {
+            let Some(frame) = self.frames.last_mut() else {
+                self.done = true;
+                return None;
+            };
+            match frame.dispatch.next() {
+                Some(Ok((next, state))) => {
+                    if next == frame.position {
+                        // One empty iteration satisfies the remaining lower bound
+                        // and is never used to start another repetition.
+                        return Some(Ok((next, state)));
                     }
-                    i = next;
+                    let count = frame.count + 1;
+                    if count < self.max {
+                        let dispatched = (self.dispatch)(self.pattern, next, state.clone());
+                        self.frames.push(RepeatFrame {
+                            position: next,
+                            count,
+                            state,
+                            dispatch: dispatched,
+                        });
+                    } else {
+                        return Some(Ok((next, state)));
+                    }
+                }
+                Some(Err(e)) => {
+                    self.done = true;
+                    return Some(Err(e));
                 }
                 None => {
-                    state.restore(saved);
-                    break;
+                    let frame = self.frames.pop().expect("active repeat frame");
+                    if frame.count >= self.min {
+                        return Some(Ok((frame.position, frame.state)));
+                    }
                 }
-            }
-        }
-
-        if (stack.len() as i64) < min {
-            return Ok(None);
-        }
-
-        if j < patterns.len() - 1 && !stack.is_empty() {
-            loop {
-                let next = match_patterns(
-                    &patterns[j + 1..],
-                    i,
-                    state,
-                    quantifier_of,
-                    dispatch,
-                )?;
-                if next.is_some() {
-                    return Ok(next);
-                }
-                if stack.len() as i64 <= min {
-                    return Ok(None);
-                }
-                let (released_i, snap) = stack.pop().unwrap();
-                i = released_i;
-                state.restore(snap);
             }
         }
     }
+}
 
-    Ok(Some(i))
+/// Lazy `MatchAll` over a pattern suffix. Each repetition state is continued
+/// through the complete remaining suffix before the next alternative is resumed.
+struct MatchSequence<'a, P, D, Q> {
+    rest_patterns: &'a [P],
+    repeat: RepeatAll<'a, P, D>,
+    quantifier_of: Q,
+    dispatch: D,
+    rest: Option<SearchIter<'a>>,
+    done: bool,
+}
+
+impl<'a, P, D, Q> Iterator for MatchSequence<'a, P, D, Q>
+where
+    D: Fn(&'a P, usize, MatchState) -> SearchIter<'a> + Clone + 'a,
+    Q: Fn(&P) -> Quantifier + Clone + 'a,
+{
+    type Item = SearchResult;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if let Some(rest) = &mut self.rest {
+                match rest.next() {
+                    Some(Ok(state)) => return Some(Ok(state)),
+                    Some(Err(e)) => {
+                        self.done = true;
+                        return Some(Err(e));
+                    }
+                    None => self.rest = None,
+                }
+            }
+            match self.repeat.next() {
+                Some(Ok((next, state))) => {
+                    self.rest = Some(match_patterns(
+                        self.rest_patterns,
+                        next,
+                        state,
+                        self.quantifier_of.clone(),
+                        self.dispatch.clone(),
+                    ));
+                }
+                Some(Err(e)) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+                None => {
+                    self.done = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn match_patterns<'a, P, D, Q>(
+    patterns: &'a [P],
+    element_index: usize,
+    state: MatchState,
+    quantifier_of: Q,
+    dispatch: D,
+) -> SearchIter<'a>
+where
+    D: Fn(&'a P, usize, MatchState) -> SearchIter<'a> + Clone + 'a,
+    Q: Fn(&P) -> Quantifier + Clone + 'a,
+{
+    let Some((pattern, rest_patterns)) = patterns.split_first() else {
+        return Box::new(std::iter::once(Ok((element_index, state))));
+    };
+    let repeat = RepeatAll::new(
+        pattern,
+        element_index,
+        quantifier_of(pattern),
+        state,
+        dispatch.clone(),
+    );
+    Box::new(MatchSequence {
+        rest_patterns,
+        repeat,
+        quantifier_of,
+        dispatch,
+        rest: None,
+        done: false,
+    })
 }
 
 // ---------------------------------------------------------------- condition helpers
@@ -191,128 +350,147 @@ fn resolve_idd(
 
 // ---------------------------------------------------------------- dispatchers
 
-fn dispatch_cell(
-    pattern: &Arc<CellPattern>,
+fn dispatch_cell<'a>(
+    pattern: &'a Arc<CellPattern>,
     cells: &[(usize, usize)],
     cell_index: usize,
     syntax: &SyntaxCore,
     env: &EvalEnv,
-    state: &mut MatchState,
-) -> CoreResult<Outcome> {
-    if cell_index >= cells.len() {
-        return Ok(None);
-    }
-    let (r, c) = cells[cell_index];
-    if let Some(cond) = &pattern.condition {
-        if !cond.test(syntax.cell(r, c), (r, c), env)? {
+    mut state: MatchState,
+) -> SearchIter<'a> {
+    let outcome = (|| {
+        if cell_index >= cells.len() {
             return Ok(None);
         }
-    }
-    if let Some(cs) = &pattern.content_spec {
-        if resolve_idd(cs, syntax, env, r, c)? != Idd::Skip {
-            state.pairs.push((pattern.clone(), (r, c)));
+        let (r, c) = cells[cell_index];
+        if let Some(cond) = &pattern.condition {
+            if !cond.test(syntax.cell(r, c), (r, c), env)? {
+                return Ok(None);
+            }
         }
-    }
-    Ok(Some(cell_index + 1))
+        if let Some(cs) = &pattern.content_spec {
+            if resolve_idd(cs, syntax, env, r, c)? != Idd::Skip {
+                state.pairs = state.pairs.push((pattern.clone(), (r, c)));
+            }
+        }
+        Ok(Some((cell_index + 1, state)))
+    })();
+    let outcome = match outcome {
+        Ok(Some(outcome)) => Some(Ok(outcome)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    };
+    Box::new(outcome.into_iter())
 }
 
-fn dispatch_subrow(
-    pattern: &SubrowPattern,
-    cells: &[(usize, usize)],
+fn dispatch_subrow<'a>(
+    pattern: &'a Arc<SubrowPattern>,
+    cells: Arc<[(usize, usize)]>,
     cell_index: usize,
     row_index: usize,
-    syntax: &SyntaxCore,
-    env: &EvalEnv,
-    state: &mut MatchState,
-) -> CoreResult<Outcome> {
-    let saved = state.snapshot();
+    syntax: &'a SyntaxCore,
+    env: &'a EvalEnv<'a>,
+    state: MatchState,
+) -> SearchIter<'a> {
+    let inner_cells = cells.clone();
     let inner = match_patterns(
         &pattern.cell_patterns,
         cell_index,
         state,
-        &|p: &Arc<CellPattern>| p.quantifier,
-        &mut |p, i, st| dispatch_cell(p, cells, i, syntax, env, st),
-    )?;
-    let Some(next) = inner else {
-        state.restore(saved);
-        return Ok(None);
-    };
-    if !cells_satisfy(syntax, env, cells, cell_index, next, pattern.condition.as_ref())? {
-        state.restore(saved);
-        return Ok(None);
-    }
-    // A zero-width subrow (next == cell_index) matches the empty sequence: it
-    // covers no cells and is never materialized in the interpretable table.
-    if next > cell_index {
-        state.subrows.push((
-            row_index,
-            cells[cell_index].1,
-            cells[next - 1].1,
-        ));
-    }
-    Ok(Some(next))
+        |p: &Arc<CellPattern>| p.quantifier,
+        move |p: &'a Arc<CellPattern>, i, state| {
+            dispatch_cell(p, &inner_cells, i, syntax, env, state)
+        },
+    );
+    Box::new(inner.filter_map(move |outcome| {
+        let (next, mut state) = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => return Some(Err(e)),
+        };
+        match cells_satisfy(
+            syntax,
+            env,
+            &cells,
+            cell_index,
+            next,
+            pattern.condition.as_ref(),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        // Empty substructures match but are not materialized in the syntax layer.
+        if next > cell_index {
+            state.subrows = state
+                .subrows
+                .push((row_index, cells[cell_index].1, cells[next - 1].1));
+        }
+        Some(Ok((next, state)))
+    }))
 }
 
-fn dispatch_row(
-    pattern: &RowPattern,
+fn dispatch_row<'a>(
+    pattern: &'a Arc<RowPattern>,
     row_index: usize,
-    syntax: &SyntaxCore,
-    env: &EvalEnv,
-    state: &mut MatchState,
-) -> CoreResult<Outcome> {
+    syntax: &'a SyntaxCore,
+    env: &'a EvalEnv<'a>,
+    state: MatchState,
+) -> SearchIter<'a> {
     if row_index >= syntax.num_rows {
-        return Ok(None);
+        return Box::new(std::iter::empty());
     }
-    if !row_satisfies(syntax, env, row_index, pattern.condition.as_ref())? {
-        return Ok(None);
+    match row_satisfies(syntax, env, row_index, pattern.condition.as_ref()) {
+        Ok(true) => {}
+        Ok(false) => return Box::new(std::iter::empty()),
+        Err(e) => return Box::new(std::iter::once(Err(e))),
     }
-    let cells = syntax.cells_of_row(row_index);
-    let saved = state.snapshot();
+    let cells: Arc<[(usize, usize)]> = syntax.cells_of_row(row_index).into();
+    let inner_cells = cells.clone();
     let inner = match_patterns(
         &pattern.subrow_patterns,
         0,
         state,
-        &|p: &Arc<SubrowPattern>| p.quantifier,
-        &mut |p, i, st| dispatch_subrow(p, &cells, i, row_index, syntax, env, st),
-    )?;
-    match inner {
-        Some(next) if next == cells.len() => Ok(Some(row_index + 1)),
-        _ => {
-            state.restore(saved);
-            Ok(None)
-        }
-    }
+        |p: &Arc<SubrowPattern>| p.quantifier,
+        move |p: &'a Arc<SubrowPattern>, i, state| {
+            dispatch_subrow(p, inner_cells.clone(), i, row_index, syntax, env, state)
+        },
+    );
+    Box::new(inner.filter_map(move |outcome| match outcome {
+        Ok((next, state)) if next == cells.len() => Some(Ok((row_index + 1, state))),
+        Ok(_) => None,
+        Err(e) => Some(Err(e)),
+    }))
 }
 
-fn dispatch_subtable(
-    pattern: &SubtablePattern,
+fn dispatch_subtable<'a>(
+    pattern: &'a Arc<SubtablePattern>,
     row_index: usize,
-    syntax: &SyntaxCore,
-    env: &EvalEnv,
-    state: &mut MatchState,
-) -> CoreResult<Outcome> {
-    let saved = state.snapshot();
+    syntax: &'a SyntaxCore,
+    env: &'a EvalEnv<'a>,
+    state: MatchState,
+) -> SearchIter<'a> {
     let inner = match_patterns(
         &pattern.row_patterns,
         row_index,
         state,
-        &|p: &Arc<RowPattern>| p.quantifier,
-        &mut |p, i, st| dispatch_row(p, i, syntax, env, st),
-    )?;
-    let Some(next) = inner else {
-        state.restore(saved);
-        return Ok(None);
-    };
-    if !rows_satisfy(syntax, env, row_index, next, pattern.condition.as_ref())? {
-        state.restore(saved);
-        return Ok(None);
-    }
-    // A zero-height subtable (all row patterns optional) matches the empty
-    // sequence and introduces no subtable boundary.
-    if next > row_index {
-        state.subtables.push((row_index, next - 1));
-    }
-    Ok(Some(next))
+        |p: &Arc<RowPattern>| p.quantifier,
+        move |p: &'a Arc<RowPattern>, i, state| dispatch_row(p, i, syntax, env, state),
+    );
+    Box::new(inner.filter_map(move |outcome| {
+        let (next, mut state) = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => return Some(Err(e)),
+        };
+        match rows_satisfy(syntax, env, row_index, next, pattern.condition.as_ref()) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        if next > row_index {
+            state.subtables = state.subtables.push((row_index, next - 1));
+        }
+        Some(Ok((next, state)))
+    }))
 }
 
 // ---------------------------------------------------------------- SyntaxMatcher
@@ -323,36 +501,58 @@ pub struct SyntaxMatch {
     pub subrows: Vec<(usize, usize, usize)>,
 }
 
+impl MatchState {
+    fn into_syntax_match(self) -> SyntaxMatch {
+        SyntaxMatch {
+            pairs: self.pairs.to_vec(),
+            subtables: self.subtables.to_vec(),
+            subrows: self.subrows.to_vec(),
+        }
+    }
+}
+
+pub(crate) fn for_each_syntax_match(
+    atp: &TablePattern,
+    syntax: &SyntaxCore,
+    env: &EvalEnv,
+    visitor: &mut dyn FnMut(SyntaxMatch) -> CoreResult<bool>,
+) -> CoreResult<bool> {
+    if !rows_satisfy(syntax, env, 0, syntax.num_rows, atp.condition.as_ref())? {
+        return Ok(false);
+    }
+    let matches = match_patterns(
+        &atp.subtable_patterns,
+        0,
+        MatchState::default(),
+        |p: &Arc<SubtablePattern>| p.quantifier,
+        |p, i, state| dispatch_subtable(p, i, syntax, env, state),
+    );
+    for outcome in matches {
+        let (next, state) = outcome?;
+        if next == syntax.num_rows && visitor(state.into_syntax_match())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn syntax_match(
     atp: &TablePattern,
     syntax: &SyntaxCore,
     env: &EvalEnv,
 ) -> CoreResult<Option<SyntaxMatch>> {
-    if !rows_satisfy(syntax, env, 0, syntax.num_rows, atp.condition.as_ref())? {
-        return Ok(None);
-    }
-    let mut state = MatchState::default();
-    let outcome = match_patterns(
-        &atp.subtable_patterns,
-        0,
-        &mut state,
-        &|p: &Arc<SubtablePattern>| p.quantifier,
-        &mut |p, i, st| dispatch_subtable(p, i, syntax, env, st),
-    )?;
-    match outcome {
-        Some(next) if next == syntax.num_rows => Ok(Some(SyntaxMatch {
-            pairs: state.pairs,
-            subtables: state.subtables,
-            subrows: state.subrows,
-        })),
-        _ => Ok(None),
-    }
+    let mut result = None;
+    for_each_syntax_match(atp, syntax, env, &mut |candidate| {
+        result = Some(candidate);
+        Ok(true)
+    })?;
+    Ok(result)
 }
 
 // ---------------------------------------------------------------- SemanticConstructor
 
 /// A soft failure of semantic construction (Java `MatchException`):
-/// `AtpMatcher.match` maps it to an empty result.
+/// `AtpMatcher.match` rejects the current candidate and resumes the search.
 pub enum SemErr {
     Match(#[allow(dead_code)] String),
     Other(CoreErr),
@@ -679,27 +879,60 @@ pub fn apply_structure(syntax: &mut SyntaxCore, result: &SyntaxMatch) -> CoreRes
     Ok(())
 }
 
-/// Port of `AtpMatcher.match` over an owned syntax (used by `cargo test`).
+/// Constructs each complete candidate in greedy order. The visitor may reject
+/// a semantically valid candidate (for example, after interpretation failure).
+/// It receives the unmodified input and the candidate structure, which can be
+/// applied to a clone for interpretation. The input changes only after acceptance.
+pub(crate) fn match_atp_with<T>(
+    atp: &TablePattern,
+    syntax: &mut SyntaxCore,
+    context_items: Vec<CtxItem>,
+    py_table: Option<&PyTableHandle>,
+    mut accept: impl FnMut(SemanticsCore, &SyntaxCore, &SyntaxMatch) -> CoreResult<Option<T>>,
+) -> CoreResult<Option<T>> {
+    let mut selected = None;
+    {
+        let env = EvalEnv { syntax, py_table };
+        for_each_syntax_match(atp, syntax, &env, &mut |candidate| {
+            let sem =
+                match construct_semantics(&candidate.pairs, context_items.clone(), syntax, &env) {
+                    Ok(sem) => sem,
+                    Err(SemErr::Match(_)) => return Ok(false),
+                    Err(SemErr::Other(e)) => return Err(e),
+                };
+            match accept(sem, syntax, &candidate)? {
+                Some(value) => {
+                    selected = Some((value, candidate));
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })?;
+    }
+    let Some((value, candidate)) = selected else {
+        return Ok(None);
+    };
+    apply_structure(syntax, &candidate)?;
+    Ok(Some(value))
+}
+
+pub(crate) fn match_atp_with_env(
+    atp: &TablePattern,
+    syntax: &mut SyntaxCore,
+    context_items: Vec<CtxItem>,
+    py_table: Option<&PyTableHandle>,
+) -> CoreResult<Option<SemanticsCore>> {
+    match_atp_with(atp, syntax, context_items, py_table, |sem, _, _| Ok(Some(sem)))
+}
+
+/// Matches and constructs semantics over an owned syntax.
 #[allow(dead_code)]
 pub fn match_atp(
     atp: &TablePattern,
     syntax: &mut SyntaxCore,
     context_items: Vec<CtxItem>,
 ) -> CoreResult<Option<SemanticsCore>> {
-    let result = {
-        let env = EvalEnv { syntax, py_table: None };
-        syntax_match(atp, syntax, &env)?
-    };
-    let Some(result) = result else {
-        return Ok(None);
-    };
-    apply_structure(syntax, &result)?;
-    let env = EvalEnv { syntax, py_table: None };
-    match construct_semantics(&result.pairs, context_items, syntax, &env) {
-        Ok(sem) => Ok(Some(sem)),
-        Err(SemErr::Match(_)) => Ok(None),
-        Err(SemErr::Other(e)) => Err(e),
-    }
+    match_atp_with_env(atp, syntax, context_items, None)
 }
 
 // ---------------------------------------------------------------- unit tests
@@ -866,6 +1099,316 @@ mod tests {
         );
         for (s, (from, to), _) in items {
             assert_eq!(cell[from..to], s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hierarchical_backtracking_tests {
+    use super::*;
+    use crate::interp::{interpret, InterpreterCfg};
+    use crate::rtl::{compile, BindingsCore};
+
+    fn table(rows: &[&[&str]]) -> SyntaxCore {
+        SyntaxCore::from_rows(
+            rows.iter()
+                .map(|row| row.iter().map(|cell| cell.to_string()).collect())
+                .collect(),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn find(rtl: &str, syntax: &SyntaxCore) -> Option<SyntaxMatch> {
+        let pattern = compile(rtl, &BindingsCore::default()).expect("compile");
+        let env = EvalEnv {
+            syntax,
+            py_table: None,
+        };
+        syntax_match(&pattern, syntax, &env).expect("match")
+    }
+
+    fn pair_positions(result: &SyntaxMatch) -> Vec<(usize, usize)> {
+        result.pairs.iter().map(|&(_, position)| position).collect()
+    }
+
+    fn assert_default_structure(syntax: &SyntaxCore) {
+        assert_eq!(syntax.subtables.len(), 1);
+        assert_eq!(
+            (syntax.subtables[0].row_start, syntax.subtables[0].row_end),
+            (0, syntax.num_rows - 1)
+        );
+        for row in &syntax.rows {
+            assert_eq!(row.subrows.len(), 1);
+            assert_eq!(
+                (row.subrows[0].col_start, row.subrows[0].col_end),
+                (0, syntax.num_cols - 1)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_subtable_backtracks_into_row_repetition() {
+        let syntax = table(&[&["A"], &["X"]]);
+        let result = find("{ [ [VAL] ]+ } { [ ['X'? VAL] ] }", &syntax)
+            .expect("A | X must be a complete match");
+        assert_eq!(result.subtables, vec![(0, 0), (1, 1)]);
+        assert_eq!(result.subrows, vec![(0, 0, 0), (1, 0, 0)]);
+        assert_eq!(pair_positions(&result), vec![(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn nested_subrow_backtracks_into_cell_repetition() {
+        let syntax = table(&[&["A", "B"]]);
+        let result =
+            find("[ { [VAL]+ } { ['B'? VAL] } ]", &syntax).expect("A | B must be a complete match");
+        assert_eq!(result.subtables, vec![(0, 0)]);
+        assert_eq!(result.subrows, vec![(0, 0, 0), (0, 1, 1)]);
+        assert_eq!(pair_positions(&result), vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn same_level_backtracking_still_works() {
+        let syntax = table(&[&["A", "B"]]);
+        let result = find("[ [VAL]+ ['B'? VAL] ]", &syntax).expect("same-level backtracking");
+        assert_eq!(result.subrows, vec![(0, 0, 1)]);
+        assert_eq!(pair_positions(&result), vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn genuine_non_match_leaves_the_input_unchanged() {
+        for (rtl, rows) in [
+            (
+                "{ [ [VAL] ]+ } { [ ['X'? VAL] ] }",
+                table(&[&["A"], &["Y"]]),
+            ),
+            ("[ { [VAL]+ } { ['B'? VAL] } ]", table(&[&["A", "C"]])),
+        ] {
+            let mut syntax = rows;
+            let pattern = compile(rtl, &BindingsCore::default()).unwrap();
+            assert!(match_atp(&pattern, &mut syntax, Vec::new())
+                .unwrap()
+                .is_none());
+            assert_default_structure(&syntax);
+        }
+    }
+
+    #[test]
+    fn complete_matches_follow_greedy_leftmost_order() {
+        let syntax = table(&[&["A", "B"]]);
+        let pattern = compile("[ { [VAL]+ } { [VAL]* } ]", &BindingsCore::default()).unwrap();
+        let env = EvalEnv {
+            syntax: &syntax,
+            py_table: None,
+        };
+        let mut candidates = Vec::new();
+        for_each_syntax_match(&pattern, &syntax, &env, &mut |candidate| {
+            candidates.push(candidate);
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].subrows, vec![(0, 0, 1)]);
+        assert_eq!(candidates[1].subrows, vec![(0, 0, 0), (0, 1, 1)]);
+        for candidate in &candidates {
+            assert_eq!(pair_positions(candidate), vec![(0, 0), (0, 1)]);
+        }
+        let first = syntax_match(&pattern, &syntax, &env).unwrap().unwrap();
+        assert_eq!(first.subrows, candidates[0].subrows);
+        assert_eq!(pair_positions(&first), pair_positions(&candidates[0]));
+    }
+
+    #[test]
+    fn rejecting_a_candidate_resumes_the_next_uncontaminated_branch() {
+        let syntax = table(&[&["A", "B"]]);
+        let pattern = compile("[ { [VAL]+ } { [VAL]* } ]", &BindingsCore::default()).unwrap();
+        let env = EvalEnv {
+            syntax: &syntax,
+            py_table: None,
+        };
+        let mut attempts = 0;
+        let mut selected = None;
+        assert!(
+            for_each_syntax_match(&pattern, &syntax, &env, &mut |candidate| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Ok(false);
+                }
+                selected = Some(candidate);
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(attempts, 2);
+        let selected = selected.unwrap();
+        assert_eq!(selected.subrows, vec![(0, 0, 0), (0, 1, 1)]);
+        assert_eq!(pair_positions(&selected), vec![(0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn semantic_failure_retries_the_next_complete_match() {
+        let mut syntax = table(&[&["left:value", "plain"]]);
+        let pattern = compile(
+            "[ { [VAL ':' VAL]+ } { [VAL]* } ]",
+            &BindingsCore::default(),
+        )
+        .unwrap();
+        let sem = match_atp(&pattern, &mut syntax, Vec::new())
+            .unwrap()
+            .expect("the second complete match is semantically valid");
+        let items: Vec<_> = sem
+            .cell_items
+            .iter()
+            .map(|item| item.s.to_string())
+            .collect();
+        assert_eq!(items, vec!["left", "value", "plain"]);
+        assert_eq!(syntax.rows[0].subrows.len(), 2);
+        assert_eq!(
+            (
+                syntax.rows[0].subrows[0].col_start,
+                syntax.rows[0].subrows[0].col_end
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                syntax.rows[0].subrows[1].col_start,
+                syntax.rows[0].subrows[1].col_end
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn rejecting_every_semantic_candidate_leaves_no_partial_result() {
+        let mut syntax = table(&[&["left:value", "plain"]]);
+        let pattern = compile(
+            "[ { [VAL ':' VAL]+ } { [VAL ':' VAL]* } ]",
+            &BindingsCore::default(),
+        )
+        .unwrap();
+        assert!(match_atp(&pattern, &mut syntax, Vec::new())
+            .unwrap()
+            .is_none());
+        assert_default_structure(&syntax);
+    }
+
+    #[test]
+    fn semantic_internal_errors_are_not_mismatches() {
+        let mut syntax = table(&[&["left:value", "plain"]]);
+        let pattern = compile(
+            "[ { [VAL=REPL('(', '')]+ } { [VAL]* } ]",
+            &BindingsCore::default(),
+        )
+        .unwrap();
+        assert!(match_atp(&pattern, &mut syntax, Vec::new()).is_err());
+        assert_default_structure(&syntax);
+    }
+
+    #[test]
+    fn interpretation_failure_can_retry_through_the_candidate_visitor() {
+        let mut syntax = table(&[&["x", "y"]]);
+        let pattern = compile(
+            "[ { [VAL : ST*->CONCAT]? } { [VAL : ()->REC]+ } ]",
+            &BindingsCore::default(),
+        )
+        .unwrap();
+        let cfg = InterpreterCfg {
+            strict_preconditions: true,
+            ..Default::default()
+        };
+        let mut attempts = 0;
+        let result = match_atp_with(
+            &pattern,
+            &mut syntax,
+            Vec::new(),
+            None,
+            |sem, syntax, candidate| {
+                attempts += 1;
+                let mut candidate_syntax = syntax.clone();
+                apply_structure(&mut candidate_syntax, candidate)?;
+                match interpret(&cfg, &candidate_syntax, &sem, None) {
+                    Ok(out) => Ok(Some(out.recordset)),
+                    Err(_) => Ok(None),
+                }
+            },
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert_eq!(attempts, 2);
+        assert_eq!(syntax.rows[0].subrows.len(), 1);
+        assert_eq!(
+            (
+                syntax.rows[0].subrows[0].col_start,
+                syntax.rows[0].subrows[0].col_end
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn resolve_idd_preserves_skip_and_compound_classification() {
+        let syntax = table(&[&["x"]]);
+        let env = EvalEnv {
+            syntax: &syntax,
+            py_table: None,
+        };
+        let atomic_skip = ContentSpec::Atomic(AtomicSpec {
+            idd: Idd::Skip,
+            extractor: None,
+            tags: Vec::new(),
+            actions: Vec::new(),
+        });
+        assert_eq!(
+            resolve_idd(&atomic_skip, &syntax, &env, 0, 0).unwrap(),
+            Idd::Skip
+        );
+
+        let plain_skip = compile("[ [SKIP] ]", &BindingsCore::default()).unwrap();
+        let cell_pattern =
+            &plain_skip.subtable_patterns[0].row_patterns[0].subrow_patterns[0].cell_patterns[0];
+        assert!(cell_pattern.content_spec.is_none());
+        assert!(syntax_match(&plain_skip, &syntax, &env)
+            .unwrap()
+            .unwrap()
+            .pairs
+            .is_empty());
+
+        for (rtl, text, expected_idd, expected_pairs) in [
+            ("[ [(SKIP){','}] ]", "x,y", Idd::Skip, 0),
+            ("[ [BLANK? SKIP | VAL] ]", "", Idd::Skip, 0),
+            ("[ [BLANK? SKIP | VAL] ]", "x", Idd::Val, 1),
+            ("[ [SKIP '-' SKIP] ]", "-", Idd::Val, 1),
+        ] {
+            let syntax = table(&[&[text]]);
+            let pattern = compile(rtl, &BindingsCore::default()).unwrap();
+            let cell_pattern =
+                &pattern.subtable_patterns[0].row_patterns[0].subrow_patterns[0].cell_patterns[0];
+            let env = EvalEnv {
+                syntax: &syntax,
+                py_table: None,
+            };
+            let idd = resolve_idd(
+                cell_pattern.content_spec.as_ref().unwrap(),
+                &syntax,
+                &env,
+                0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(idd, expected_idd, "{rtl}");
+            let result = syntax_match(&pattern, &syntax, &env).unwrap().unwrap();
+            assert_eq!(result.pairs.len(), expected_pairs, "{rtl}");
+            if rtl == "[ [SKIP '-' SKIP] ]" {
+                let mut syntax = syntax;
+                let sem = match_atp(&pattern, &mut syntax, Vec::new())
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    sem.cell_items.is_empty(),
+                    "all-skip compound derives no items"
+                );
+            }
         }
     }
 }

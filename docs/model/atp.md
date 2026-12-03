@@ -362,16 +362,23 @@ and cells of the ITM instance.  This:
 - partitions the cells of each row into subrows, guided by subrow patterns;
 - produces a correspondence `M` between cell patterns and individual cells.
 
-Matching proceeds *top-down* through the hierarchy using a **greedy strategy with
-backtracking**:
+Matching proceeds *top-down* through the hierarchy using **greedy-first search with
+hierarchical backtracking**:
 
 1. A pattern with a non-exact quantifier (`+`, `*`, or `?`) attempts to consume as
    many consecutive rows (or cells) as possible.
-2. If a subsequent sibling pattern then fails to match, the algorithm backtracks by
-   releasing one row (or cell) at a time until a valid assignment is found or all
-   possibilities are exhausted.
-3. Matching fails if any required pattern cannot be satisfied (minimum count not
-   reached, or condition violated).
+2. Every nested substructure retains its alternative internal partitions. If the
+   continuation fails, the most recent unused internal alternative is resumed before
+   the whole occurrence is released and a shorter repetition is tried.
+3. Each branch carries its own matched pairs and boundaries. Failed branches do not
+   contaminate later alternatives, and alternatives are not merged by endpoint.
+4. Matching fails only after all partitions are exhausted (including minimum counts
+   and conditions). Greediness determines exploration order, not whether a complete
+   match exists.
+
+A zero-progress iteration is emitted at most once, satisfies the remaining lower
+bound, and is not repeated. Empty subrows and subtables are not materialized in the
+syntax layer.
 
 The table-level condition (if present) is checked first: if any cell in the table
 violates it, matching fails immediately.
@@ -379,14 +386,15 @@ violates it, matching fails immediately.
 A match is *complete* at the top level only when *all* rows of the ITM instance
 have been consumed by the subtable patterns.
 
-All accumulated pattern–substructure pairs are applied to the ITM instance only
-after the entire syntactic matching succeeds; if matching fails, the ITM instance
-is left unmodified.
+The selected pattern–substructure pairs are applied to the ITM instance only after
+the complete candidate is accepted; if every candidate fails, the ITM instance is
+left unmodified.
 
 ### Stage 2 — Semantic layer construction
 
-After a successful syntactic match, each cell pattern–cell pair `(P_cell, c) ∈ M`
-is processed in the order induced by the pattern hierarchy:
+For each complete syntactic match, considered in greedy order, every cell
+pattern–cell pair `(P_cell, c) ∈ M` is processed in the order induced by the pattern
+hierarchy:
 
 **Phase 1 — Content resolution:** the content specification of `P_cell` is applied
 to cell `c`:
@@ -404,7 +412,8 @@ For each resulting atomic spec with `idd ≠ SKIP`, a cell-derived item is creat
 set of the corresponding type (VAL, ATTR, or AUX).
 
 If the cell text does not conform to the expected structure (e.g. a required
-delimiter is missing), phase 1 fails and matching is aborted.
+delimiter is missing), phase 1 rejects only the current candidate. The search resumes
+with the next complete syntactic match in greedy order.
 
 **Phase 2 — Action instantiation:** for each item derived in phase 1, every action
 specification in its atomic spec is instantiated into a concrete interpretation
@@ -413,9 +422,10 @@ provider specifications are also created at this point and added to the ITM
 instance.  The resulting actions are added to the ITM instance's action set `A`.
 
 Once all pairs in `M` are processed successfully, [table
-interpretation](itm.md#table-interpretation) is executed.  Matching is
-considered successful only if table interpretation produces a valid recordset; if it
-fails, the ITM instance is not modified.
+interpretation](itm.md#table-interpretation) follows. If semantic construction or
+interpretation fails, the next complete syntactic match is considered. The ATP
+matches the ITM instance only if at least one candidate produces a valid recordset;
+if no candidate succeeds, the ITM instance is not modified.
 
 ---
 

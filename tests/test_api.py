@@ -348,3 +348,43 @@ def test_interpreter_num_threads_concurrent_scoped_pools():
     with ThreadPoolExecutor(max_workers=2) as pool:
         outputs = list(pool.map(run, [2, 2]))
     assert outputs == [expected, expected]
+
+
+
+def test_hierarchical_backtracking_boundaries_and_pairs():
+    table = make_table([["A"], ["X"]])
+    pattern = rtl_compile("{ [ [VAL] ]+ } { [ ['X'? VAL] ] }")
+    itm = AtpMatcher.match(pattern, table)
+    assert itm is not None
+    assert [(s.row_start, s.row_end) for s in table.subtables()] == [(0, 0), (1, 1)]
+    assert [(i.cell.row, i.cell.col) for i in itm.semantics.cell_derived_items()] == [(0, 0), (1, 0)]
+
+    table = make_table([["A", "B"]])
+    pattern = rtl_compile("[ { [VAL]+ } { ['B'? VAL] } ]")
+    itm = AtpMatcher.match(pattern, table)
+    assert itm is not None
+    assert [(s.col_start, s.col_end) for s in table.row(0).subrows()] == [(0, 0), (1, 1)]
+    assert [(i.cell.row, i.cell.col) for i in itm.semantics.cell_derived_items()] == [(0, 0), (0, 1)]
+
+
+@pytest.mark.parametrize("with_callback", [False, True])
+def test_semantic_failure_retries_next_match_through_python(with_callback):
+    table = make_table([["left:value", "plain"]])
+    first = "EXT('any') ? VAL ':' VAL" if with_callback else "VAL ':' VAL"
+    bindings = Bindings.of().cell("any", lambda _cell: True) if with_callback else None
+    pattern = RtlCompiler.compile(f"[ {{ [{first}]+ }} {{ [VAL]* }} ]", bindings)
+
+    itm = AtpMatcher.match(pattern, table)
+
+    assert itm is not None
+    assert [i.str for i in itm.semantics.cell_derived_items()] == ["left", "value", "plain"]
+    assert [(s.col_start, s.col_end) for s in table.row(0).subrows()] == [(0, 0), (1, 1)]
+
+
+def test_rejecting_all_semantic_matches_does_not_modify_python_syntax():
+    table = make_table([["left:value", "plain"]])
+    pattern = rtl_compile("[ { [VAL ':' VAL]+ } { [VAL ':' VAL]* } ]")
+
+    assert AtpMatcher.match(pattern, table) is None
+    assert [(s.row_start, s.row_end) for s in table.subtables()] == [(0, 0)]
+    assert [(s.col_start, s.col_end) for s in table.row(0).subrows()] == [(0, 1)]
