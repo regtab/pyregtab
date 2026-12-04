@@ -75,7 +75,7 @@ from pyregtab._core import (
 
 from pyregtab import dsl
 
-__version__ = "0.7.7"
+__version__ = "0.7.8"
 
 __all__ = [
     "TableSyntax", "Cell", "Row", "Subrow", "Subtable", "GridPosition",

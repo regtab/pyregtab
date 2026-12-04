@@ -109,4 +109,4 @@ Requires **Python 3.10+**; binary wheels for Windows, Linux, and macOS.
 ---
 
 !!! note "Status"
-    Current release: **0.7.7** (optimized hierarchical ATP backtracking and reduced allocation overhead; jRegTab 0.7.1 API) · License: **MIT** · [PyPI](https://pypi.org/project/pyregtab/) · [GitHub](https://github.com/regtab/pyregtab)
+    Current release: **0.7.8** (hierarchical ATP backtracking with conservative fast-path fallback; jRegTab 0.7.1 API) · License: **MIT** · [PyPI](https://pypi.org/project/pyregtab/) · [GitHub](https://github.com/regtab/pyregtab)

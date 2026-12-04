@@ -16,11 +16,13 @@ and interprets the match into a relational **recordset**:
 TableSyntax → RtlCompiler/TablePattern → AtpMatcher → TableInterpreter → Recordset
 ```
 
-**pyRegTab 0.7.7** follows the jRegTab 0.7.1 API and shared test corpus,
+**pyRegTab 0.7.8** follows the jRegTab 0.7.1 API and shared test corpus,
 adding complete hierarchical ATP backtracking and retry after soft semantic
 failures. A conservative fast path and snapshot-based rollback keep ordinary
 matching close to 0.7.4 performance, with reduced allocation for row coordinates
-and structure application. It includes the
+and structure application. This release fixes fast-path delegation to complete
+hierarchical search when greedy nested partitioning leaves a repeated subtable
+or subrow below its minimum repetition count. It includes the
 embedded RTL DSL `pyregtab.dsl` — a port of jRegTab's `ru.icc.regtab.dsl`
 (added upstream in jRegTab 0.3.0). Python-side extras on top of the Java API:
 `AtpMatcher.match_many` (parallel batch matching), `TableInterpreter.with_num_threads`
