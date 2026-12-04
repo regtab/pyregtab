@@ -426,7 +426,7 @@ fn fast_match_patterns<P>(
             }
         }
         if count < min {
-            return Ok(None);
+            return Ok(Some(FastOutcome::Backtrack));
         }
         if j < patterns.len() - 1 && count > 0 {
             match fast_match_patterns(&patterns[j + 1..], i, state, quantifier_of, dispatch)? {
@@ -594,7 +594,7 @@ fn fast_syntax_match(
             Ok(FastMatch::Complete(Some(state.into_syntax_match())))
         }
         Some(FastOutcome::Backtrack) => Ok(FastMatch::Backtrack),
-        _ => Ok(FastMatch::Complete(None)),
+        _ => Ok(FastMatch::Backtrack),
     }
 }
 
@@ -1458,6 +1458,65 @@ mod hierarchical_backtracking_tests {
         assert_eq!(result.subtables, vec![(0, 0), (1, 1)]);
         assert_eq!(result.subrows, vec![(0, 0, 0), (1, 0, 0)]);
         assert_eq!(pair_positions(&result), vec![(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn fast_path_unmet_subtable_minimum_delegates_to_hierarchical_search() {
+        let syntax = table(&[&["A"], &["B"]]);
+        let rtl = "{ [ [VAL] ]+ }{2}";
+        let result = find(rtl, &syntax).expect("A | B must satisfy two non-empty subtables");
+        assert_eq!(result.subtables, vec![(0, 0), (1, 1)]);
+        assert_eq!(result.subrows, vec![(0, 0, 0), (1, 0, 0)]);
+        assert_eq!(pair_positions(&result), vec![(0, 0), (1, 0)]);
+
+        let mut syntax = table(&[&["A"], &["B"]]);
+        let pattern = compile(rtl, &BindingsCore::default()).unwrap();
+        match_atp(&pattern, &mut syntax, Vec::new())
+            .unwrap()
+            .expect("the accepted structure must be applied");
+        let boundaries: Vec<_> = syntax
+            .subtables
+            .iter()
+            .map(|s| (s.row_start, s.row_end))
+            .collect();
+        assert_eq!(boundaries, vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn fast_path_unmet_subrow_minimum_delegates_to_hierarchical_search() {
+        let syntax = table(&[&["A", "B"]]);
+        let rtl = "[ { [VAL]+ }{2} ]";
+        let result = find(rtl, &syntax).expect("A | B must satisfy two non-empty subrows");
+        assert_eq!(result.subtables, vec![(0, 0)]);
+        assert_eq!(result.subrows, vec![(0, 0, 0), (0, 1, 1)]);
+        assert_eq!(pair_positions(&result), vec![(0, 0), (0, 1)]);
+
+        let mut syntax = table(&[&["A", "B"]]);
+        let pattern = compile(rtl, &BindingsCore::default()).unwrap();
+        match_atp(&pattern, &mut syntax, Vec::new())
+            .unwrap()
+            .expect("the accepted structure must be applied");
+        let boundaries: Vec<_> = syntax.rows[0]
+            .subrows
+            .iter()
+            .map(|s| (s.col_start, s.col_end))
+            .collect();
+        assert_eq!(boundaries, vec![(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn fast_path_unmet_minimum_still_enforces_the_lower_bound() {
+        for (rtl, rows) in [
+            ("{ [ [VAL] ]+ }{3}", table(&[&["A"], &["B"]])),
+            ("[ { [VAL]+ }{3} ]", table(&[&["A", "B"]])),
+        ] {
+            let mut syntax = rows;
+            let pattern = compile(rtl, &BindingsCore::default()).unwrap();
+            assert!(match_atp(&pattern, &mut syntax, Vec::new())
+                .unwrap()
+                .is_none());
+            assert_default_structure(&syntax);
+        }
     }
 
     #[test]
